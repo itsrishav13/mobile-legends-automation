@@ -4,8 +4,10 @@ Uses ADB for screen capture and touch input, plus OpenCV template matching
 to detect customer orders and station states.
 """
 
+import gzip
 import subprocess
 import struct
+import threading
 import time
 import os
 import argparse
@@ -27,7 +29,8 @@ except ImportError:
 ORDER_BAND_X = (0.36, 0.84)
 ORDER_BAND_Y = (0.12, 0.39)
 ORDER_CARD_CLUSTER_DX = 0.060
-ORDER_MATCH_SCALES = (0.90, 0.95, 1.0)
+ORDER_MATCH_DOWNSCALE = 0.5
+ORDER_MATCH_SCALES = (0.94, 1.0)
 ORDER_DETECTION_THRESHOLD = 0.84
 ORDER_ITEM_THRESHOLDS = {
     "burger": 0.78,
@@ -148,31 +151,52 @@ if not os.path.exists(ADB_EXE):
 # ---------------------------------------------------------------------------
 # ADB Helpers
 # ---------------------------------------------------------------------------
+def _decode_raw_screencap(raw: bytes) -> np.ndarray | None:
+    """Decode Android raw screencap RGBA payload into a BGR image."""
+    if len(raw) < 16:
+        return None
+    w, h, _ = struct.unpack("<III", raw[:12])
+    expected = w * h * 4
+    if 0 < w <= 8192 and 0 < h <= 8192 and len(raw) >= expected + 12:
+        payload = raw[len(raw) - expected:]
+        rgba = np.frombuffer(payload, dtype=np.uint8).reshape((h, w, 4))
+        return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+    return None
+
+
 def adb_screencap() -> np.ndarray:
-    """Capture the Android screen via raw ADB screencap (fast), with PNG fallback."""
-    proc = subprocess.run(
-        [ADB_EXE, "exec-out", "screencap"],
+    """Capture the Android screen via gzip-compressed raw screencap, with PNG/raw fallbacks."""
+    proc_gz = subprocess.run(
+        [ADB_EXE, "exec-out", "screencap | gzip -1"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        check=True,
     )
-    raw = proc.stdout
-    if len(raw) >= 16:
-        w, h, _ = struct.unpack("<III", raw[:12])
-        expected = w * h * 4
-        if 0 < w <= 8192 and 0 < h <= 8192 and len(raw) >= expected + 12:
-            payload = raw[len(raw) - expected:]
-            rgba = np.frombuffer(payload, dtype=np.uint8).reshape((h, w, 4))
-            return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+    if proc_gz.returncode == 0 and proc_gz.stdout:
+        try:
+            img = _decode_raw_screencap(gzip.decompress(proc_gz.stdout))
+            if img is not None:
+                return img
+        except (OSError, EOFError, gzip.BadGzipFile):
+            pass
 
     proc_png = subprocess.run(
         [ADB_EXE, "exec-out", "screencap", "-p"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+    )
+    if proc_png.returncode == 0 and proc_png.stdout:
+        img_array = np.frombuffer(proc_png.stdout, np.uint8)
+        img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+        if img is not None:
+            return img
+
+    proc_raw = subprocess.run(
+        [ADB_EXE, "exec-out", "screencap"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         check=True,
     )
-    img_array = np.frombuffer(proc_png.stdout, np.uint8)
-    img = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+    img = _decode_raw_screencap(proc_raw.stdout)
     if img is None:
         raise RuntimeError("Failed to decode screenshot from ADB.")
     return img
@@ -267,26 +291,33 @@ def detect_order_items(frame: np.ndarray, templates: dict, read_payout: bool = F
     if band.size == 0:
         return []
 
-    hsv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    band_hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
+    ds = ORDER_MATCH_DOWNSCALE
+    band_small = cv2.resize(band, (0, 0), fx=ds, fy=ds, interpolation=cv2.INTER_AREA) if ds < 1.0 else band
+    bh, bw = band_hsv.shape[:2]
     found = []
     for name, template in templates.items():
         if float(np.std(template)) < 1.0:
             continue
         base_thresh = max(ORDER_ITEM_THRESHOLDS.get(name, ORDER_DETECTION_THRESHOLD), MATCH_THRESHOLD)
         for scale in ORDER_MATCH_SCALES:
-            tw = max(12, int(template.shape[1] * scale))
-            th = max(12, int(template.shape[0] * scale))
-            if tw >= band.shape[1] or th >= band.shape[0]:
+            tw_full = max(12, int(template.shape[1] * scale))
+            th_full = max(12, int(template.shape[0] * scale))
+            tw = max(8, int(round(tw_full * ds)))
+            th = max(8, int(round(th_full * ds)))
+            if tw >= band_small.shape[1] or th >= band_small.shape[0]:
                 continue
             resized = cv2.resize(template, (tw, th), interpolation=cv2.INTER_AREA)
-            response = cv2.matchTemplate(band, resized, cv2.TM_CCOEFF_NORMED)
+            response = cv2.matchTemplate(band_small, resized, cv2.TM_CCOEFF_NORMED)
             for _ in range(8):
                 _, score, _, point = cv2.minMaxLoc(response)
                 if score < base_thresh:
                     break
-                cx = point[0] + tw // 2 + x0
-                cy = point[1] + th // 2 + y0
-                chk_patch = hsv_frame[max(0, cy - 32):min(h, cy + 32), max(0, cx - 32):min(w, cx + 32)]
+                bx = int(round((point[0] + tw * 0.5) / ds))
+                by = int(round((point[1] + th * 0.5) / ds))
+                cx = bx + x0
+                cy = by + y0
+                chk_patch = band_hsv[max(0, by - 32):min(bh, by + 32), max(0, bx - 32):min(bw, bx + 32)]
                 chk_ratio = float(np.count_nonzero(
                     (chk_patch[:, :, 0] >= 38) & (chk_patch[:, :, 0] <= 85)
                     & (chk_patch[:, :, 1] >= 110) & (chk_patch[:, :, 2] >= 130)
@@ -339,9 +370,9 @@ def detect_order_items(frame: np.ndarray, templates: dict, read_payout: bool = F
 def read_card_priority(frame: np.ndarray, icon_x: int, read_payout: bool = False) -> tuple[float, bool, int | None]:
     """Read timer bar fill, Rush status, and optionally numeric payout."""
     h, w = frame.shape[:2]
-    # Narrow strip aligned strictly to the vertical patience bar (~38-54px left of icon center).
-    bar_x0 = max(0, int(icon_x - 0.0225 * w))
-    bar_x1 = max(bar_x0 + 2, int(icon_x - 0.0158 * w))
+    # Narrow strip aligned strictly to the vertical patience bar (~41-58px left of icon center).
+    bar_x0 = max(0, int(icon_x - 0.0242 * w))
+    bar_x1 = max(bar_x0 + 2, int(icon_x - 0.0170 * w))
     bar = frame[int(0.13 * h):int(0.35 * h), bar_x0:bar_x1]
     is_rush = False
     if bar.size:
@@ -366,8 +397,8 @@ def read_card_priority(frame: np.ndarray, icon_x: int, read_payout: bool = False
     banner = frame[int(0.10 * h):int(0.14 * h), max(0, icon_x - 70):min(w, icon_x + 70)]
     if banner.size:
         bhsv = cv2.cvtColor(banner, cv2.COLOR_BGR2HSV)
-        bred1 = cv2.inRange(bhsv, np.array([0, 120, 120]), np.array([10, 255, 255]))
-        bred2 = cv2.inRange(bhsv, np.array([170, 120, 120]), np.array([180, 255, 255]))
+        bred1 = cv2.inRange(bhsv, np.array([0, 170, 140]), np.array([10, 255, 255]))
+        bred2 = cv2.inRange(bhsv, np.array([170, 170, 140]), np.array([180, 255, 255]))
         if np.count_nonzero(cv2.bitwise_or(bred1, bred2)) > banner.shape[0] * banner.shape[1] * 0.12:
             is_rush = True
 
@@ -685,7 +716,7 @@ class StationStateDetector:
 
     @staticmethod
     def check_fryer(frame: np.ndarray, center: tuple[float, float]) -> str | None:
-        """Detect whether a fryer basket is frying/full vs empty yellow oil."""
+        """Detect whether a fryer basket is actively frying, holding cooked food, or empty oil."""
         h, w = frame.shape[:2]
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         cx, cy = int(center[0] * w), int((center[1] + 0.065) * h)
@@ -695,6 +726,24 @@ class StationStateDetector:
             green = cv2.inRange(timer_patch, np.array([35, 80, 80]), np.array([90, 255, 255]))
             if np.count_nonzero(green) > timer_patch.shape[0] * timer_patch.shape[1] * 0.12:
                 return "occupied"
+        # Distinguish cooked golden-brown food in the basket from bare yellow oil.
+        bx, by = int(center[0] * w), int(center[1] * h)
+        basket = hsv[max(0, by - 28):min(h, by + 28), max(0, bx - 28):min(w, bx + 28)]
+        if basket.size == 0:
+            return None
+        area = max(1, basket.shape[0] * basket.shape[1])
+        brown = float(np.count_nonzero(
+            (basket[:, :, 0] <= 17) & (basket[:, :, 1] >= 100)
+            & (basket[:, :, 2] >= 70) & (basket[:, :, 2] <= 210)
+        )) / area
+        if brown >= 0.05:
+            return "occupied"
+        bright_yel = float(np.count_nonzero(
+            (basket[:, :, 0] >= 18) & (basket[:, :, 0] <= 32)
+            & (basket[:, :, 1] >= 160) & (basket[:, :, 2] >= 200)
+        )) / area
+        if bright_yel >= 0.65 and brown <= 0.02:
+            return "empty"
         return None
 
     @staticmethod
@@ -794,9 +843,11 @@ def keep_stations_cooking(frame: np.ndarray, w: int, h: int, model: dict | None,
         f_state, _ = classify_station(frame, center, model, family="fryer")
         if f_state is None:
             f_state = StationStateDetector.check_fryer(frame, center)
-        if f_state != "empty" and stock_counts.get(food, 0) < max_slots:
+        collected = f_state != "empty" and stock_counts.get(food, 0) < max_slots
+        if collected:
             taps.append(basket_tap)
-        if f_state != "occupied":
+        # Refill empty baskets immediately, and also right after collecting a finished basket.
+        if f_state != "occupied" or collected:
             taps.append(raw_tap)
 
     # 2. Keep all unlocked oven shelves baking AND both prep plates pre-topped.
@@ -1128,7 +1179,11 @@ def main() -> None:
                 os.makedirs(capture_dir, exist_ok=True)
                 tag = seconds_left if seconds_left is not None else int(max(0.0, (safety_deadline - now) + args.stop_at)) if safety_deadline else 0
                 name = f"round_{int(time.time())}_{tag}s.png"
-                cv2.imwrite(os.path.join(capture_dir, name), frame)
+                threading.Thread(
+                    target=cv2.imwrite,
+                    args=(os.path.join(capture_dir, name), frame.copy()),
+                    daemon=True,
+                ).start()
                 last_capture = now
 
             stock_counts = stock_tracker.update(frame)
