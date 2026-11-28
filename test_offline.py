@@ -5,7 +5,7 @@ import cv2
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from train_station_model import FRYERS, GRILLS, OVENS
-from auto_restaurant import (
+from auto_undersea_restaurant import (
     CookingPlanner,
     ORDER_TEMPLATES_DIR,
     StockTracker,

@@ -16,13 +16,13 @@ Automated ADB + OpenCV + Tesseract bot for the **Undersea Restaurant** mini-game
 Connect the phone with USB debugging enabled and open the Undersea Restaurant event page. Start the round manually on the phone, then run:
 
 ```powershell
-python auto_restaurant.py --dry-run
+python auto_undersea_restaurant.py --dry-run
 ```
 
 Dry run captures frames and logs detections without tapping. To run the bot live during an active round:
 
 ```powershell
-python auto_restaurant.py
+python auto_undersea_restaurant.py
 ```
 
 The script will not start a round or spend a ticket. Press `Ctrl+C` to stop.
