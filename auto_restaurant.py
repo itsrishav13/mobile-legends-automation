@@ -1196,8 +1196,8 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="read screenshots and log detections without tapping")
     parser.add_argument("--autocook-only", action="store_true", help="disable serving; only repeat cooking taps")
     parser.add_argument("--threshold", type=float, default=MATCH_THRESHOLD, help="base template confidence (0..1)")
-    parser.add_argument("--stop-at", type=int, default=30,
-                        help="minimize with this many seconds remaining (0 disables cutoff; default: 30)")
+    parser.add_argument("--stop-at", type=int, default=0,
+                        help="minimize with this many seconds remaining (0 disables cutoff; default: 0)")
     parser.add_argument("--capture-every", type=float, default=10.0,
                         help="save an active-round frame every N seconds for later labeling (0 disables)")
     parser.add_argument("--smart-cook", action="store_true", default=True,

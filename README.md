@@ -9,7 +9,7 @@ Automated ADB + OpenCV + Tesseract bot for the **Undersea Restaurant** mini-game
 - **Per-food stock tracking** — checks exact burger, chicken, fries, pizza, cola, and ice cream slots via calibrated HSV rules
 - **Smart cooking (`--smart-cook`)** — prioritizes dishes ordered by waiting customers, tops up empty counter slots, collects finished items from grill/fryer/oven, and pairs pizza toppings (`onion` + `sausage`) before crust plates
 - **Trained station model** — nearest-example classifier (`station_model.npz`) for grill cells, fryer baskets, and pizza oven shelves, with HSV fallback
-- **Safety cutoff** — returns to the Android home screen at `--stop-at` seconds remaining (default: `30`)
+- **Safety cutoff** — optionally returns to the Android home screen at `--stop-at` seconds remaining (default: `0`, disabled)
 
 ## Start
 
@@ -34,7 +34,7 @@ The script will not start a round or spend a ticket. Press `Ctrl+C` to stop.
 | `--dry-run` | off | Log detections without sending taps |
 | `--autocook-only` | off | Only cook; don't serve customers |
 | `--threshold` | `0.75` | Base template confidence (`0..1`) |
-| `--stop-at` | `30` | Minimize the game with this many seconds remaining (`0` disables cutoff) |
+| `--stop-at` | `0` | Minimize the game with this many seconds remaining (`0` disables cutoff) |
 | `--capture-every` | `10` | Save an active-round frame every N seconds (`0` disables) |
 | `--smart-cook` / `--no-smart-cook` | on | Smart continuous cooking vs legacy tap list |
 | `--serve-all` / `--no-serve-all` | on | Serve all ready items in priority order vs single item per frame |
