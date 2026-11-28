@@ -70,8 +70,8 @@ STATION_TAPS = {
     "raw_fries": (0.305, 0.915),
     "fryer_chicken": (0.255, 0.765),
     "fryer_fries": (0.315, 0.765),
-    "pizza_onion": (0.422, 0.505),
-    "pizza_sausage": (0.422, 0.615),
+    "pizza_onion": (0.422, 0.478),
+    "pizza_sausage": (0.422, 0.600),
     "pizza_plate_1": (0.497, 0.515),
     "pizza_plate_2": (0.497, 0.630),
     "oven_1": (0.480, 0.765),
@@ -267,6 +267,7 @@ def detect_order_items(frame: np.ndarray, templates: dict, read_payout: bool = F
     if band.size == 0:
         return []
 
+    hsv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     found = []
     for name, template in templates.items():
         if float(np.std(template)) < 1.0:
@@ -285,9 +286,16 @@ def detect_order_items(frame: np.ndarray, templates: dict, read_payout: bool = F
                     break
                 cx = point[0] + tw // 2 + x0
                 cy = point[1] + th // 2 + y0
-                if not any(abs(hit["x"] - cx) < ORDER_ICON_MIN_SEPARATION
-                           and abs(hit["y"] - cy) < ORDER_ICON_MIN_SEPARATION
-                           and hit["item"] == name for hit in found):
+                chk_patch = hsv_frame[max(0, cy - 32):min(h, cy + 32), max(0, cx - 32):min(w, cx + 32)]
+                chk_ratio = float(np.count_nonzero(
+                    (chk_patch[:, :, 0] >= 38) & (chk_patch[:, :, 0] <= 85)
+                    & (chk_patch[:, :, 1] >= 110) & (chk_patch[:, :, 2] >= 130)
+                )) / max(1, chk_patch.shape[0] * chk_patch.shape[1]) if chk_patch.size else 0.0
+                if chk_ratio < 0.12 and not any(
+                    abs(hit["x"] - cx) < ORDER_ICON_MIN_SEPARATION
+                    and abs(hit["y"] - cy) < ORDER_ICON_MIN_SEPARATION
+                    and hit["item"] == name for hit in found
+                ):
                     found.append({"item": name, "x": cx, "y": cy, "score": float(score)})
                 cv2.rectangle(
                     response,
@@ -331,21 +339,25 @@ def detect_order_items(frame: np.ndarray, templates: dict, read_payout: bool = F
 def read_card_priority(frame: np.ndarray, icon_x: int, read_payout: bool = False) -> tuple[float, bool, int | None]:
     """Read timer bar fill, Rush status, and optionally numeric payout."""
     h, w = frame.shape[:2]
-    # Vertical patience bar sits ~40-65px left of the icon center.
-    bar = frame[int(0.13 * h):int(0.35 * h), max(0, icon_x - 75):max(1, icon_x - 30)]
+    # Narrow strip aligned strictly to the vertical patience bar (~38-54px left of icon center).
+    bar_x0 = max(0, int(icon_x - 0.0225 * w))
+    bar_x1 = max(bar_x0 + 2, int(icon_x - 0.0158 * w))
+    bar = frame[int(0.13 * h):int(0.35 * h), bar_x0:bar_x1]
     is_rush = False
     if bar.size:
         hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
-        green = cv2.inRange(hsv, np.array([35, 70, 70]), np.array([95, 255, 255]))
-        red1 = cv2.inRange(hsv, np.array([0, 90, 90]), np.array([12, 255, 255]))
-        red2 = cv2.inRange(hsv, np.array([168, 90, 90]), np.array([180, 255, 255]))
-        green_rows = np.where(np.count_nonzero(green, axis=1) >= 2)[0]
-        red_rows = np.where(np.count_nonzero(cv2.bitwise_or(red1, red2), axis=1) >= 2)[0]
+        green = cv2.inRange(hsv, np.array([35, 110, 120]), np.array([88, 255, 255]))
+        # Empty bar trough is H~21, S<=165, V<=185; filled yellow/orange/red has S>=185, V>=200.
+        red1 = cv2.inRange(hsv, np.array([0, 185, 200]), np.array([18, 255, 255]))
+        red2 = cv2.inRange(hsv, np.array([168, 185, 200]), np.array([180, 255, 255]))
+        red = cv2.bitwise_or(red1, red2)
+        min_px = 3 if bar.shape[1] >= 6 else 1
+        active = cv2.bitwise_or(green, red)
+        active_rows = int(np.count_nonzero(np.count_nonzero(active, axis=1) >= min_px))
+        red_rows = int(np.count_nonzero(np.count_nonzero(red, axis=1) >= min_px))
         total_rows = max(1, bar.shape[0])
-        if len(green_rows) >= len(red_rows):
-            fill = len(green_rows) / total_rows
-        else:
-            fill = len(red_rows) / total_rows
+        fill = active_rows / total_rows
+        if red_rows > active_rows * 0.6 and 0 < active_rows:
             is_rush = True
     else:
         fill = 1.0
@@ -371,7 +383,7 @@ def read_card_priority(frame: np.ndarray, icon_x: int, read_payout: bool = False
                 text = pytesseract.image_to_string(
                     binary,
                     config="--psm 7 -c tessedit_char_whitelist=0123456789",
-                    timeout=1.0,
+                    timeout=2.0,
                 )
             except RuntimeError:
                 text = ""
@@ -407,6 +419,30 @@ class StockTracker:
         self.ready_slots: dict[str, list[tuple[float, float]]] = {k: [] for k in self.OUTPUT_SLOTS}
 
     @staticmethod
+    def _burger_slot_metrics(hsv: np.ndarray, cx: int, cy: int, r: int) -> tuple[float, float, float, float]:
+        """Return (fill_ratio, top_green, mid_green, mid_red) for a burger slot."""
+        fh, fw = hsv.shape[:2]
+        patch = hsv[max(0, cy - r):min(fh, cy + r), max(0, cx - r):min(fw, cx + r)]
+        n = max(1, patch.shape[0] * patch.shape[1]) if patch.size else 1
+        ratio = float(np.count_nonzero((patch[:, :, 1] >= 80) & (patch[:, :, 2] >= 90))) / n if patch.size else 0.0
+        top = hsv[max(0, cy - 36):max(1, cy - 12), max(0, cx - 24):min(fw, cx + 24)]
+        top_green = float(np.count_nonzero(
+            (top[:, :, 0] >= 32) & (top[:, :, 0] <= 88) & (top[:, :, 1] >= 70) & (top[:, :, 2] >= 80)
+        )) / max(1, top.shape[0] * top.shape[1]) if top.size else 0.0
+        mid = hsv[max(0, cy - 16):min(fh, cy + 22), max(0, cx - 28):min(fw, cx + 28)]
+        if mid.size:
+            mid_area = max(1, mid.shape[0] * mid.shape[1])
+            mid_green = float(np.count_nonzero(
+                (mid[:, :, 0] >= 32) & (mid[:, :, 0] <= 88) & (mid[:, :, 1] >= 70) & (mid[:, :, 2] >= 80)
+            )) / mid_area
+            mid_red = float(np.count_nonzero(
+                ((mid[:, :, 0] <= 10) | (mid[:, :, 0] >= 165)) & (mid[:, :, 1] >= 120)
+            )) / mid_area
+        else:
+            mid_green, mid_red = 0.0, 0.0
+        return ratio, top_green, mid_green, mid_red
+
+    @staticmethod
     def _is_slot_ready(food: str, patch: np.ndarray,
                        full_hsv: np.ndarray | None = None,
                        center_px: tuple[int, int] | None = None) -> bool:
@@ -417,32 +453,15 @@ class StockTracker:
         n = max(1, patch.shape[0] * patch.shape[1])
 
         if food == "burger":
-            # Must be non-empty, closed top bun (not open-faced green), AND have fillings (not empty bun).
-            ratio = float(np.count_nonzero((s >= 80) & (v >= 90))) / n
-            if ratio < 0.35:
-                return False
+            # Must be non-empty, closed top bun (not open-faced green), AND have lettuce filling
+            # (bun+patty without lettuce/tomato has mid_red>0 from patty but mid_green~0 and cannot serve).
             if full_hsv is not None and center_px is not None:
-                cx, cy = center_px
-                fh, fw = full_hsv.shape[:2]
-                top = full_hsv[max(0, cy - 36):max(1, cy - 12), max(0, cx - 24):min(fw, cx + 24)]
-                if top.size:
-                    top_green = float(np.count_nonzero(
-                        (top[:, :, 0] >= 32) & (top[:, :, 0] <= 88) & (top[:, :, 1] >= 70) & (top[:, :, 2] >= 80)
-                    )) / max(1, top.shape[0] * top.shape[1])
-                    if top_green > 0.15:
-                        return False
-                mid = full_hsv[max(0, cy - 16):min(fh, cy + 22), max(0, cx - 28):min(fw, cx + 28)]
-                if mid.size:
-                    mid_area = max(1, mid.shape[0] * mid.shape[1])
-                    mid_green = float(np.count_nonzero(
-                        (mid[:, :, 0] >= 32) & (mid[:, :, 0] <= 88) & (mid[:, :, 1] >= 70) & (mid[:, :, 2] >= 80)
-                    )) / mid_area
-                    mid_red = float(np.count_nonzero(
-                        ((mid[:, :, 0] <= 10) | (mid[:, :, 0] >= 165)) & (mid[:, :, 1] >= 120)
-                    )) / mid_area
-                    if mid_green < 0.05 and mid_red < 0.05:
-                        return False
-            return True
+                ratio, top_green, mid_green, _ = StockTracker._burger_slot_metrics(
+                    full_hsv, center_px[0], center_px[1], StockTracker.PATCH_RADIUS
+                )
+                return ratio >= 0.35 and top_green <= 0.15 and mid_green >= 0.08
+            ratio = float(np.count_nonzero((s >= 80) & (v >= 90))) / n
+            return ratio >= 0.35
         if food == "chicken":
             # Empty plates are white/grey (S~20); cooked items are warm golden (S>=80).
             ratio = float(np.count_nonzero((s >= 80) & (v >= 90))) / n
@@ -796,9 +815,9 @@ def keep_stations_cooking(frame: np.ndarray, w: int, h: int, model: dict | None,
     free_oven = max(0, len(OVEN_POINTS) - oven_occupied)
     for plate_center, plate_tap in prep_plates:
         if not _pizza_plate_is_topped(frame, plate_center):
-            # Always pair onion + sausage BEFORE tapping crust to avoid Missing ingredients.
-            taps.extend((STATION_TAPS["pizza_onion"], STATION_TAPS["pizza_sausage"], plate_tap))
+            taps.extend((STATION_TAPS["pizza_onion"], STATION_TAPS["pizza_sausage"]))
             if free_oven > 0:
+                taps.append(plate_tap)
                 free_oven -= 1
         elif free_oven > 0:
             # Already pre-topped; send directly into an open oven shelf.
@@ -808,6 +827,17 @@ def keep_stations_cooking(frame: np.ndarray, w: int, h: int, model: dict | None,
     # 3. Burger grills & assembly: keep all 4 grills cooking and finish all 4 burgers.
     burger_count = stock_counts.get("burger", 0)
     missing_burgers = max(0, 4 - burger_count)
+    # Count slots that already hold bun + patty without lettuce/tomato toppings.
+    hsv_full = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    fh, fw = frame.shape[:2]
+    patty_only_slots = 0
+    for nx, ny in StockTracker.OUTPUT_SLOTS["burger"]:
+        ratio, top_g, mid_g, mid_r = StockTracker._burger_slot_metrics(
+            hsv_full, int(nx * fw), int(ny * fh), StockTracker.PATCH_RADIUS
+        )
+        if ratio >= 0.35 and top_g <= 0.15 and mid_g < 0.08 and mid_r >= 0.06:
+            patty_only_slots += 1
+
     cooked_grills = []
     empty_grills = []
     uncertain_grills = 0
@@ -824,15 +854,21 @@ def keep_stations_cooking(frame: np.ndarray, w: int, h: int, model: dict | None,
 
     used_grills: list[tuple[float, float]] = []
     if missing_burgers > 0:
-        if cooked_grills:
-            used_grills = cooked_grills[:missing_burgers]
+        # Finish any bun+patty plates waiting for lettuce/tomato first.
+        fix_toppings = min(missing_burgers, patty_only_slots)
+        for _ in range(fix_toppings):
+            taps.extend((STATION_TAPS["lettuce"], STATION_TAPS["tomato"]))
+        new_burgers_needed = missing_burgers - fix_toppings
+        if new_burgers_needed > 0 and cooked_grills:
+            used_grills = cooked_grills[:new_burgers_needed]
+            # Order: bun -> lettuce -> tomato -> cooked_patty avoids Missing ingredients popups.
             taps.extend([STATION_TAPS["bun"]] * len(used_grills))
-            taps.extend(used_grills)
             for _ in range(len(used_grills)):
                 taps.extend((STATION_TAPS["lettuce"], STATION_TAPS["tomato"]))
-        else:
+            taps.extend(used_grills)
+        elif new_burgers_needed > 0:
             # Keep buns ready on empty slots while patties cook.
-            taps.extend([STATION_TAPS["bun"]] * missing_burgers)
+            taps.extend([STATION_TAPS["bun"]] * new_burgers_needed)
 
     # 4. Drinks & Ice Cream (top up whenever slots have room).
     if stock_counts.get("cola", 0) < 3:
@@ -1032,7 +1068,7 @@ def main() -> None:
                 not round_started
                 or not bar_visible
                 or (now - last_ocr_sync >= 3.5)
-                or (safety_deadline is not None and safety_deadline - now <= 8.0)
+                or (safety_deadline is not None and safety_deadline - now <= 8.0 and now - last_ocr_sync >= 0.8)
             )
             seconds_left = read_round_seconds(frame) if need_ocr else None
             if seconds_left is not None and last_seconds_left is not None:
