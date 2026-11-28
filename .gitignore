@@ -1,0 +1,10 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Large local recordings and auto-saved round captures
+*.mp4
+training_captures/
+live_check.png
