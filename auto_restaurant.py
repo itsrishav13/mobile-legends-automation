@@ -5,6 +5,7 @@ to detect customer orders and station states.
 """
 
 import gzip
+import queue
 import subprocess
 import struct
 import threading
@@ -202,45 +203,113 @@ def adb_screencap() -> np.ndarray:
     return img
 
 
+class _AdbShellSession:
+    """Persistent `adb shell` stdin/stdout runner to eliminate per-batch spawn latency."""
+
+    def __init__(self, adb_exe: str):
+        self.adb_exe = adb_exe
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._seq = 0
+
+    def _ensure_started(self) -> subprocess.Popen:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                [self.adb_exe, "shell"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        return self._proc
+
+    def run(self, commands: list[str]) -> None:
+        if not commands:
+            return
+        # Never pass 'sh -c' to adb shell (adb joins args unquoted and 'sh -c' eats cmd[0]).
+        batch = "; ".join(commands)
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    proc = self._ensure_started()
+                    assert proc.stdin is not None and proc.stdout is not None
+                    self._seq += 1
+                    sentinel = f"__ADB_DONE_{self._seq}__"
+                    proc.stdin.write(f"{batch}; echo {sentinel}\n")
+                    proc.stdin.flush()
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            raise EOFError("ADB shell stream closed")
+                        if line.strip() == sentinel:
+                            return
+                except (OSError, EOFError, BrokenPipeError):
+                    self._reset_locked()
+                    if attempt == 1:
+                        subprocess.run(
+                            [self.adb_exe, "shell", batch],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=True,
+                        )
+
+    def _reset_locked(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+            except OSError:
+                pass
+            self._proc = None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._proc is not None:
+                try:
+                    if self._proc.stdin and self._proc.poll() is None:
+                        self._proc.stdin.write("exit\n")
+                        self._proc.stdin.flush()
+                    self._proc.wait(timeout=1.5)
+                except (OSError, subprocess.SubprocessError):
+                    self._reset_locked()
+                self._proc = None
+
+
+_ADB_SHELL: _AdbShellSession | None = None
+
+
+def _get_adb_shell() -> _AdbShellSession:
+    global _ADB_SHELL
+    if _ADB_SHELL is None:
+        _ADB_SHELL = _AdbShellSession(ADB_EXE)
+    return _ADB_SHELL
+
+
+def close_adb_shell() -> None:
+    """Close the shared persistent ADB shell session if open."""
+    if _ADB_SHELL is not None:
+        _ADB_SHELL.close()
+
+
 def adb_tap(norm_x: float, norm_y: float, width: int, height: int) -> None:
     """Tap at normalized coordinates."""
     x = int(norm_x * width)
     y = int(norm_y * height)
-    subprocess.run(
-        [ADB_EXE, "shell", "input", "tap", str(x), str(y)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
+    _get_adb_shell().run([f"input tap {x} {y}"])
 
 
 def adb_taps(points: list[tuple[float, float]] | tuple[tuple[float, float], ...],
              width: int, height: int, interval_ms: int = 0) -> None:
-    """Tap each point in sequence in a single ADB shell call."""
-    commands = []
-    for norm_x, norm_y in points:
-        x, y = int(norm_x * width), int(norm_y * height)
-        commands.append(f"input tap {x} {y}")
-    if commands:
-        # Never pass 'sh -c' to adb shell (adb joins args unquoted and 'sh -c' eats cmd[0]).
-        subprocess.run(
-            [ADB_EXE, "shell", "; ".join(commands)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
+    """Tap each point in sequence in a single ADB shell batch."""
+    commands = [f"input tap {int(nx * width)} {int(ny * height)}" for nx, ny in points]
+    _get_adb_shell().run(commands)
 
 
 def adb_swipe(x1: float, y1: float, x2: float, y2: float, width: int, height: int, duration_ms: int = SWIPE_DURATION_MS) -> None:
     """Swipe/drag between two normalized coordinates."""
     px1, py1 = int(x1 * width), int(y1 * height)
     px2, py2 = int(x2 * width), int(y2 * height)
-    subprocess.run(
-        [ADB_EXE, "shell", "input", "swipe", str(px1), str(py1), str(px2), str(py2), str(duration_ms)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
+    _get_adb_shell().run([f"input swipe {px1} {py1} {px2} {py2} {duration_ms}"])
 
 
 def adb_swipes(swipes: list[tuple[float, float, float, float]], width: int, height: int,
@@ -251,13 +320,7 @@ def adb_swipes(swipes: list[tuple[float, float, float, float]], width: int, heig
         px1, py1 = int(x1 * width), int(y1 * height)
         px2, py2 = int(x2 * width), int(y2 * height)
         commands.append(f"input swipe {px1} {py1} {px2} {py2} {duration_ms}")
-    if commands:
-        subprocess.run(
-            [ADB_EXE, "shell", "; ".join(commands)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
+    _get_adb_shell().run(commands)
 
 
 # ---------------------------------------------------------------------------
@@ -809,29 +872,12 @@ def _grill_is_cooked(frame: np.ndarray, center: tuple[float, float]) -> bool:
     return np.count_nonzero(green) < patch.shape[0] * patch.shape[1] * 0.10
 
 
-def keep_stations_cooking(frame: np.ndarray, w: int, h: int, model: dict | None,
-                          planner: CookingPlanner | None = None,
-                          orders: list[dict] | None = None,
-                          stock: StockTracker | None = None,
-                          dry_run: bool = False) -> None:
-    """Collect finished food, load empty stations, and prep needed dishes."""
-    if planner is None or orders is None or stock is None:
-        non_grill_points = [p for p in COOKING_POINTS if p not in GRILL_POINTS]
-        if not dry_run:
-            adb_taps(non_grill_points, w, h, TAP_INTERVAL_MS)
-        empty_grills = []
-        for point in GRILL_POINTS:
-            state, _ = classify_grill(frame, point, model)
-            if state == "empty":
-                empty_grills.extend((STATION_TAPS["raw_patty"], point))
-            elif state == "occupied" and _grill_is_cooked(frame, point):
-                empty_grills.append(point)
-        if empty_grills and not dry_run:
-            adb_taps(empty_grills, w, h, TAP_INTERVAL_MS)
-        return
-
+def plan_station_taps(frame: np.ndarray, model: dict | None,
+                      planner: CookingPlanner, orders: list[dict],
+                      stock: StockTracker) -> list[tuple[float, float]]:
+    """Compute the cooking/assembly/refill taps needed for the current frame."""
     stock_counts = stock.counts
-    to_cook = planner.plan(orders, stock_counts)
+    planner.plan(orders, stock_counts)
     taps: list[tuple[float, float]] = []
 
     # 1. Collect finished fryer items & refill empty baskets.
@@ -943,6 +989,31 @@ def keep_stations_cooking(frame: np.ndarray, w: int, h: int, model: dict | None,
     if pre_refill > 0 or post_refill > 0:
         taps = ([STATION_TAPS["raw_patty"]] * pre_refill) + taps + ([STATION_TAPS["raw_patty"]] * post_refill)
 
+    return taps
+
+
+def keep_stations_cooking(frame: np.ndarray, w: int, h: int, model: dict | None,
+                          planner: CookingPlanner | None = None,
+                          orders: list[dict] | None = None,
+                          stock: StockTracker | None = None,
+                          dry_run: bool = False) -> None:
+    """Collect finished food, load empty stations, and prep needed dishes."""
+    if planner is None or orders is None or stock is None:
+        non_grill_points = [p for p in COOKING_POINTS if p not in GRILL_POINTS]
+        if not dry_run:
+            adb_taps(non_grill_points, w, h, TAP_INTERVAL_MS)
+        empty_grills = []
+        for point in GRILL_POINTS:
+            state, _ = classify_grill(frame, point, model)
+            if state == "empty":
+                empty_grills.extend((STATION_TAPS["raw_patty"], point))
+            elif state == "occupied" and _grill_is_cooked(frame, point):
+                empty_grills.append(point)
+        if empty_grills and not dry_run:
+            adb_taps(empty_grills, w, h, TAP_INTERVAL_MS)
+        return
+
+    taps = plan_station_taps(frame, model, planner, orders, stock)
     if taps and not dry_run:
         adb_taps(taps, w, h, TAP_INTERVAL_MS)
 
@@ -1030,6 +1101,95 @@ def adb_home() -> None:
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
 
+class _OcrWorker:
+    """Background OCR worker so periodic Tesseract calls never stall the action loop."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._req: tuple[np.ndarray, float] | None = None
+        self._res: tuple[int, float] | None = None
+        self._busy = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def submit(self, frame: np.ndarray, capture_ts: float) -> None:
+        with self._lock:
+            if self._busy:
+                return
+            self._req = (frame.copy(), capture_ts)
+            self._busy = True
+        self._wake.set()
+
+    def consume(self) -> tuple[int, float] | None:
+        with self._lock:
+            res = self._res
+            self._res = None
+            return res
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if not self._wake.wait(timeout=0.2):
+                continue
+            self._wake.clear()
+            with self._lock:
+                req = self._req
+                self._req = None
+            if req is None:
+                with self._lock:
+                    self._busy = False
+                continue
+            frame, ts = req
+            sec = read_round_seconds(frame)
+            with self._lock:
+                if sec is not None:
+                    self._res = (sec, ts)
+                self._busy = False
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        self._thread.join(timeout=1.0)
+
+
+def _plan_serve_swipes(orders: list[dict], stock_tracker: StockTracker,
+                       w: int, serve_all: bool) -> tuple[list[tuple[float, float, float, float]], list[tuple[str, float]]]:
+    """Build ordered drag swipes across detected orders without waiting for incomplete items."""
+    if not orders:
+        return [], []
+    priority_orders = sorted(
+        orders,
+        key=lambda o: (
+            o["timer_fill"],
+            0 if o["is_rush"] else 1,
+            -(o["payout"] if o["payout"] is not None else 0),
+        ),
+    )
+    swipes: list[tuple[float, float, float, float]] = []
+    planned: list[tuple[str, float]] = []
+    if serve_all:
+        for priority in priority_orders:
+            if not priority["items"]:
+                continue
+            card_x = priority["x"] / w
+            for hit in sorted(priority["items"], key=lambda i: i["score"], reverse=True):
+                slot = stock_tracker.pop_slot(hit["item"])
+                if slot is not None:
+                    swipes.append((slot[0], slot[1], card_x, 0.25))
+                    planned.append((hit["item"], card_x))
+    else:
+        priority = priority_orders[0]
+        if priority["items"]:
+            item = max(priority["items"], key=lambda hit: hit["score"])
+            card_x = priority["x"] / w
+            slot = stock_tracker.pop_slot(item["item"])
+            if slot is not None:
+                swipes.append((slot[0], slot[1], card_x, 0.25))
+                planned.append((item["item"], card_x))
+    return swipes, planned
+
+
 def main() -> None:
     global MATCH_THRESHOLD
     parser = argparse.ArgumentParser(description="Live ADB auto-cook and serve helper for MOBA Restaurant")
@@ -1075,7 +1235,7 @@ def main() -> None:
     stock_tracker = StockTracker()
     cooking_planner = CookingPlanner() if args.smart_cook else None
 
-    print(f"[+] Starting live loop: {len(COOKING_POINTS)} cooking points, {TAP_INTERVAL_MS} ms spacing; "
+    print(f"[+] Starting 3-worker pipeline: {len(COOKING_POINTS)} cooking points, {TAP_INTERVAL_MS} ms spacing; "
           f"serving {'off' if args.autocook_only else 'on'}; "
           f"smart-cook {'on' if args.smart_cook else 'off'}; "
           f"serve-all {'on' if args.serve_all else 'off'}.")
@@ -1089,6 +1249,125 @@ def main() -> None:
             adb_tap(0.875, 0.900, pw, ph)
             time.sleep(1.0)
 
+    capture_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "training_captures")
+    stop_event = threading.Event()
+    capture_gate = threading.Event()
+    capture_gate.set()
+    frame_q: queue.Queue = queue.Queue(maxsize=1)
+    action_q: queue.Queue = queue.Queue(maxsize=1)
+    ocr_worker = _OcrWorker()
+
+    state_lock = threading.Lock()
+    shared_state = {
+        "round_started": False,
+        "safety_deadline": None,
+        "last_ocr_submit": 0.0,
+    }
+
+    def capture_worker() -> None:
+        while not stop_event.is_set():
+            if not capture_gate.wait(timeout=0.1):
+                continue
+            capture_gate.clear()
+            if stop_event.is_set():
+                break
+            try:
+                t0 = time.perf_counter()
+                cap_ts = time.monotonic()
+                frame = landscape_frame(adb_screencap())
+                cap_ms = (time.perf_counter() - t0) * 1000.0
+                while not stop_event.is_set():
+                    try:
+                        frame_q.put((cap_ts, cap_ms, frame), timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+            except Exception as exc:
+                print(f"[!] Capture error: {exc}")
+                time.sleep(0.5)
+                capture_gate.set()
+
+    def vision_worker() -> None:
+        while not stop_event.is_set():
+            try:
+                cap_ts, cap_ms, frame = frame_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                t0 = time.perf_counter()
+                h, w = frame.shape[:2]
+                bar_visible = round_timer_visible(frame)
+                with state_lock:
+                    r_started = shared_state["round_started"]
+                    s_deadline = shared_state["safety_deadline"]
+                    last_sub = shared_state["last_ocr_submit"]
+
+                ocr_res = ocr_worker.consume()
+                sync_sec, sync_ts = ocr_res if ocr_res is not None else (None, None)
+                if not r_started:
+                    sync_sec = read_round_seconds(frame)
+                    sync_ts = cap_ts
+                else:
+                    need_ocr = (
+                        not bar_visible
+                        or (cap_ts - last_sub >= 3.5)
+                        or (s_deadline is not None and s_deadline - cap_ts <= 8.0 and cap_ts - last_sub >= 0.8)
+                    )
+                    if need_ocr:
+                        with state_lock:
+                            shared_state["last_ocr_submit"] = cap_ts
+                        ocr_worker.submit(frame, cap_ts)
+
+                stock_counts = stock_tracker.update(frame)
+                orders = []
+                swipes: list[tuple[float, float, float, float]] = []
+                planned_serves: list[tuple[str, float]] = []
+                if not args.autocook_only and (r_started or sync_sec is not None):
+                    orders = detect_order_items(frame, templates, read_payout=args.ocr_payout)
+                    if orders and not args.dry_run:
+                        swipes, planned_serves = _plan_serve_swipes(orders, stock_tracker, w, args.serve_all)
+
+                cook_taps: list[tuple[float, float]] = []
+                fallback_cook = False
+                if not args.dry_run and (r_started or sync_sec is not None):
+                    if cooking_planner is not None:
+                        cook_taps = plan_station_taps(frame, station_model, cooking_planner, orders, stock_tracker)
+                    else:
+                        fallback_cook = True
+
+                vis_ms = (time.perf_counter() - t0) * 1000.0
+                pkt = {
+                    "cap_ts": cap_ts,
+                    "cap_ms": cap_ms,
+                    "vis_ms": vis_ms,
+                    "frame": frame,
+                    "w": w,
+                    "h": h,
+                    "bar_visible": bar_visible,
+                    "seconds_left": sync_sec,
+                    "ocr_ts": sync_ts,
+                    "stock_counts": stock_counts,
+                    "orders": orders,
+                    "swipes": swipes,
+                    "planned_serves": planned_serves,
+                    "cook_taps": cook_taps,
+                    "fallback_cook": fallback_cook,
+                }
+                while not stop_event.is_set():
+                    try:
+                        action_q.put(pkt, timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+            except Exception as exc:
+                print(f"[!] Vision error: {exc}")
+                capture_gate.set()
+
+    cap_thread = threading.Thread(target=capture_worker, daemon=True)
+    vis_thread = threading.Thread(target=vision_worker, daemon=True)
+    cap_thread.start()
+    vis_thread.start()
+
     inactive_since = None
     round_started = False
     safety_deadline = None
@@ -1099,9 +1378,9 @@ def main() -> None:
     last_capture = 0.0
     last_score = None
     orders_served = 0
-    capture_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "training_captures")
-    while True:
-        try:
+
+    try:
+        while True:
             now = time.monotonic()
             if safety_deadline is not None and now >= safety_deadline:
                 print(f"[+] Wall-clock safety cutoff reached ({args.stop_at}s); minimizing the game.")
@@ -1111,30 +1390,34 @@ def main() -> None:
                     adb_home()
                 break
 
-            frame = landscape_frame(adb_screencap())
-            h, w = frame.shape[:2]
+            try:
+                pkt = action_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
             now = time.monotonic()
-            bar_visible = round_timer_visible(frame)
-            need_ocr = (
-                not round_started
-                or not bar_visible
-                or (now - last_ocr_sync >= 3.5)
-                or (safety_deadline is not None and safety_deadline - now <= 8.0 and now - last_ocr_sync >= 0.8)
-            )
-            seconds_left = read_round_seconds(frame) if need_ocr else None
+            frame = pkt["frame"]
+            w, h = pkt["w"], pkt["h"]
+            bar_visible = pkt["bar_visible"]
+            seconds_left = pkt["seconds_left"]
+            ocr_ts = pkt["ocr_ts"] or pkt["cap_ts"]
+
             if seconds_left is not None and last_seconds_left is not None:
-                expected = last_seconds_left - (now - last_ocr_sync)
-                # Reject impossible OCR drops/spikes (e.g. 91s -> 2s glitch) when bar is visible.
+                expected = last_seconds_left - (ocr_ts - last_ocr_sync)
                 if bar_visible and not (expected - 8.0 <= seconds_left <= expected + 3.0):
                     seconds_left = None
+
             if seconds_left is not None:
-                last_ocr_sync = now
+                last_ocr_sync = ocr_ts
                 inactive_since = None
                 round_started = True
                 last_seconds_left = seconds_left
                 if args.stop_at > 0:
-                    candidate_deadline = now + max(0.0, seconds_left - args.stop_at)
+                    candidate_deadline = ocr_ts + max(0.0, seconds_left - args.stop_at)
                     safety_deadline = candidate_deadline if safety_deadline is None else min(safety_deadline, candidate_deadline)
+                with state_lock:
+                    shared_state["round_started"] = True
+                    shared_state["safety_deadline"] = safety_deadline
 
                 print(f"[timer] {seconds_left}s remaining | served: {orders_served}")
                 if args.stop_at > 0 and seconds_left <= args.stop_at:
@@ -1149,6 +1432,8 @@ def main() -> None:
                     print("[stock] filling requested starter stock")
                     fill_starter_stock(w, h)
                     starter_stock_filled = True
+                    capture_gate.set()
+                    continue
             elif round_started and bar_visible:
                 inactive_since = None
                 est_left = int(max(0.0, (safety_deadline - now) + args.stop_at)) if safety_deadline is not None else max(0, (last_seconds_left or 0) - int(now - last_ocr_sync))
@@ -1158,10 +1443,12 @@ def main() -> None:
                     print("[+] Round timer did not appear; stopping.")
                     break
                 time.sleep(0.15)
+                capture_gate.set()
                 continue
             elif inactive_since is None:
                 inactive_since = now
                 time.sleep(0.15)
+                capture_gate.set()
                 continue
             elif now - inactive_since >= 2.0:
                 print("[+] Round timer is gone; stopping the action loop.")
@@ -1173,6 +1460,7 @@ def main() -> None:
                 break
             else:
                 time.sleep(0.15)
+                capture_gate.set()
                 continue
 
             if args.capture_every > 0 and now - last_capture >= args.capture_every:
@@ -1186,76 +1474,55 @@ def main() -> None:
                 ).start()
                 last_capture = now
 
-            stock_counts = stock_tracker.update(frame)
-            stock_summary = ", ".join(f"{k}={v}" for k, v in stock_counts.items() if v > 0)
-            if stock_summary:
-                print(f"[stock] ready: {stock_summary}")
-
-            orders = []
-            if not args.autocook_only:
-                orders = detect_order_items(frame, templates, read_payout=args.ocr_payout)
-                for order in orders:
-                    rush_tag = " RUSH" if order["is_rush"] else ""
-                    payout_str = f" reward={order['payout']}" if order["payout"] is not None else ""
-                    print(f"[order x={order['x'] / w:.3f} timer={order['timer_fill']:.2f}{rush_tag}{payout_str}] " + ", ".join(
-                        f"{hit['item']} ({hit['score']:.2f})" for hit in order["items"]))
-                if orders and not args.dry_run:
-                    priority_orders = sorted(
-                        orders,
-                        key=lambda o: (
-                            o["timer_fill"],
-                            0 if o["is_rush"] else 1,
-                            -(o["payout"] if o["payout"] is not None else 0),
-                        ),
-                    )
-                    if args.serve_all:
-                        all_swipes: list[tuple[float, float, float, float]] = []
-                        all_planned: list[tuple[str, tuple[float, float], float]] = []
-                        for priority in priority_orders:
-                            if not priority["items"]:
-                                continue
-                            card_x = priority["x"] / w
-                            for hit in sorted(priority["items"], key=lambda i: i["score"], reverse=True):
-                                item = hit["item"]
-                                slot = stock_tracker.pop_slot(item)
-                                if slot is not None:
-                                    all_swipes.append((slot[0], slot[1], card_x, 0.25))
-                                    all_planned.append((item, slot, card_x))
-                        if all_swipes:
-                            adb_swipes(all_swipes, w, h, SWIPE_DURATION_MS)
-                            if ACTION_DELAY > 0:
-                                time.sleep(ACTION_DELAY)
-                            for item, slot, card_x in all_planned:
-                                print(f"[serve] dragged {item} to card x={card_x:.3f}")
-                            orders_served += len(all_swipes)
-                    else:
-                        priority = priority_orders[0]
-                        if priority["items"]:
-                            item = max(priority["items"], key=lambda hit: hit["score"])
-                            slot = stock_tracker.pop_slot(item["item"])
-                            if slot is not None and serve_item(item["item"], priority["x"] / w, w, h, source=slot):
-                                print(f"[serve] dragged {item['item']} to card x={priority['x'] / w:.3f}")
-                                orders_served += 1
+            serve_ms = 0.0
+            cook_ms = 0.0
+            swipes = pkt["swipes"]
+            planned_serves = pkt["planned_serves"]
+            cook_taps = pkt["cook_taps"]
 
             if not args.dry_run:
-                if safety_deadline is not None and time.monotonic() >= safety_deadline:
-                    continue
-                keep_stations_cooking(
-                    frame, w, h, station_model,
-                    planner=cooking_planner,
-                    orders=orders,
-                    stock=stock_tracker,
-                    dry_run=args.dry_run,
-                )
+                if swipes:
+                    t_s0 = time.perf_counter()
+                    adb_swipes(swipes, w, h, SWIPE_DURATION_MS)
+                    if ACTION_DELAY > 0:
+                        time.sleep(ACTION_DELAY)
+                    serve_ms = (time.perf_counter() - t_s0) * 1000.0
+                    orders_served += len(swipes)
 
-        except KeyboardInterrupt:
-            print("\n[+] Stopped by user.")
-            if last_score is not None:
-                print(f"[+] Final score: {last_score}")
-            break
-        except Exception as exc:
-            print(f"[!] Error: {exc}")
-            time.sleep(1.0)
+                if safety_deadline is None or time.monotonic() < safety_deadline:
+                    t_c0 = time.perf_counter()
+                    if pkt["fallback_cook"]:
+                        keep_stations_cooking(frame, w, h, station_model, dry_run=False)
+                    elif cook_taps:
+                        adb_taps(cook_taps, w, h, TAP_INTERVAL_MS)
+                    cook_ms = (time.perf_counter() - t_c0) * 1000.0
+
+            # Open capture gate immediately once touches finish so capture overlaps logging.
+            capture_gate.set()
+
+            stock_summary = ", ".join(f"{k}={v}" for k, v in pkt["stock_counts"].items() if v > 0)
+            if stock_summary:
+                print(f"[stock] ready: {stock_summary}")
+            for order in pkt["orders"]:
+                rush_tag = " RUSH" if order["is_rush"] else ""
+                payout_str = f" reward={order['payout']}" if order["payout"] is not None else ""
+                print(f"[order x={order['x'] / w:.3f} timer={order['timer_fill']:.2f}{rush_tag}{payout_str}] " + ", ".join(
+                    f"{hit['item']} ({hit['score']:.2f})" for hit in order["items"]))
+            for item, card_x in planned_serves:
+                print(f"[serve] dragged {item} to card x={card_x:.3f}")
+            print(f"[perf] cap={pkt['cap_ms']:.0f}ms vis={pkt['vis_ms']:.0f}ms serve={serve_ms:.0f}ms cook={cook_ms:.0f}ms ({len(cook_taps)}taps)")
+
+    except KeyboardInterrupt:
+        print("\n[+] Stopped by user.")
+        if last_score is not None:
+            print(f"[+] Final score: {last_score}")
+    finally:
+        stop_event.set()
+        capture_gate.set()
+        ocr_worker.stop()
+        close_adb_shell()
+        cap_thread.join(timeout=1.0)
+        vis_thread.join(timeout=1.0)
 
 
 if __name__ == "__main__":
